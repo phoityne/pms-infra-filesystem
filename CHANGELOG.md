@@ -1,6 +1,6 @@
 # Revision history for pms-infra-filesystem
 
-## Unreleased
+## 0.0.5.0 -- 2027-01-01
 
 * Add `pms-append-file` to append contents to the end of a file. A newline is inserted before the contents only when the file does not already end with one; the file (and its parent directories) is created when missing.
 * Add tests for `pms-append-file` and its pure helper `appendBytes`.
