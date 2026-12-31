@@ -1,5 +1,10 @@
 # Revision history for pms-infra-filesystem
 
+## Unreleased
+
+* Add `pms-append-file` to append contents to the end of a file. A newline is inserted before the contents only when the file does not already end with one; the file (and its parent directories) is created when missing.
+* Add tests for `pms-append-file` and its pure helper `appendBytes`.
+
 ## 0.0.4.0 -- 2026-06-15
 
 * Added pms-infra-agent-server: TCP server listen/accept functionality for AI agents.

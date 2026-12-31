@@ -26,6 +26,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy.Char8 as BL
 import qualified Data.Text.Encoding.Error as TEE
+import Data.Word (Word8)
 import AIAgent.DiffPatch.Unified (patchFile)
 import Text.Regex.TDFA (getAllMatches, (=~), AllMatches(..))
 
@@ -86,6 +87,7 @@ cmd2task = await >>= \case
     go (DM.FileInfoFileSystemCommand dat)  = genFileInfoTask dat
     go (DM.GrepFileFileSystemCommand dat)  = genGrepFileTask dat
     go (DM.ReplaceFileFileSystemCommand dat) = genReplaceFileTask dat
+    go (DM.AppendFileFileSystemCommand dat) = genAppendFileTask dat
 
 ---------------------------------------------------------------------------------
 -- |
@@ -567,6 +569,88 @@ writeFileTask resQ cmdDat path contents = flip E.catchAny errHdl $ do
 
     errHdl :: E.SomeException -> IO ()
     errHdl e = toolsCallResponse resQ jsonRpc (ExitFailure 1) "" (show e)
+
+
+---------------------------------------------------------------------------------
+-- | Generate an IO task that appends contents to the end of a file.
+-- Validates the sandbox restriction, the contents size and the target type
+-- before returning the task.
+genAppendFileTask :: DM.AppendFileFileSystemCommandData -> AppContext (IOTask ())
+genAppendFileTask dat = do
+  let argsBS = DM.unRawJsonByteString $ dat^.DM.argumentsAppendFileFileSystemCommandData
+  argsDat <- liftEither $ eitherDecode argsBS
+
+  let path     = argsDat^.pathAppendFileParams
+      contents = argsDat^.contentsAppendFileParams
+  abPath <- liftIO $ makeAbsolute path
+
+  resQ       <- view DM.responseQueueDomainData <$> lift ask
+  sandboxDir <- view DM.sandboxDirDomainData    <$> lift ask
+
+  when (not (permitedPath sandboxDir abPath))
+    $ throwError $ "genAppendFileTask: path is not under sandboxDir. path: " ++ abPath
+
+  let maxAppendSize = 1024 * 1024  -- 1MB
+      bs   = TE.encodeUtf8 (T.pack contents)
+      size = BS.length bs
+
+  when (size > maxAppendSize)
+    $ throwError $ "genAppendFileTask: contents size exceeds limit (1MB). size=" ++ show size
+
+  isDir <- liftIO $ doesDirectoryExist abPath
+  when isDir
+    $ throwError $ "genAppendFileTask: path is a directory. path: " ++ abPath
+
+  $logDebugS DM._LOGTAG $ T.pack $ "appendFileTask: path : " ++ abPath
+  return $ appendFileTask resQ dat abPath bs
+
+-- | Append the given bytes to the end of the file at the given absolute path.
+-- The file is created (with its parent directories) when it does not exist.
+-- On success returns the file path in stdout; on failure returns the error in stderr.
+appendFileTask :: STM.TQueue DM.McpResponse
+               -> DM.AppendFileFileSystemCommandData
+               -> FilePath        -- ^ absolute path of the target file
+               -> BS.ByteString   -- ^ UTF-8 encoded contents to append
+               -> IOTask ()
+appendFileTask resQ cmdDat path bs = flip E.catchAny errHdl $ do
+  hPutStrLn stderr $ "[INFO] PMS.Infra.FileSystem.DS.Core.work.appendFileTask run. " ++ path
+
+  -- Empty contents: nothing is written and no file is created.
+  unless (BS.null bs) $ do
+    createDirectoryIfMissing True (takeDirectory path)
+
+    -- Open once (no truncation, created if missing), peek only the last byte,
+    -- then write the separator and the contents in a single write.
+    withBinaryFile path ReadWriteMode $ \h -> do
+      size  <- hFileSize h
+      lastB <- if size <= 0
+                 then return Nothing
+                 else do
+                   hSeek h AbsoluteSeek (size - 1)
+                   fmap fst . BS.uncons <$> BS.hGet h 1
+      hSeek h SeekFromEnd 0
+      BS.hPut h (appendBytes lastB bs)
+
+  toolsCallResponse resQ jsonRpc ExitSuccess path ""
+
+  hPutStrLn stderr "[INFO] PMS.Infra.FileSystem.DS.Core.work.appendFileTask end."
+
+  where
+    jsonRpc = cmdDat^.DM.jsonrpcAppendFileFileSystemCommandData
+
+    errHdl :: E.SomeException -> IO ()
+    errHdl e = toolsCallResponse resQ jsonRpc (ExitFailure 1) "" (show e)
+
+-- | Pure helper: bytes to append to a file.
+-- The first argument is the last byte of the existing file
+-- (Nothing when the file is missing or empty).
+-- A newline is inserted only when the existing content does not already end
+-- with one. CRLF endings are covered because their last byte is also 0x0A.
+appendBytes :: Maybe Word8 -> BS.ByteString -> BS.ByteString
+appendBytes _ bs | BS.null bs = BS.empty  -- nothing to append
+appendBytes Nothing bs        = bs        -- missing or empty file: no separator
+appendBytes (Just 0x0A) bs    = bs        -- already ends with a newline
+appendBytes (Just _) bs       = BS.cons 0x0A bs
 
 
 ---------------------------------------------------------------------------------

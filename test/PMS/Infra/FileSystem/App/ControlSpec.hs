@@ -9,7 +9,7 @@ import Control.Concurrent.Async
 import qualified Control.Concurrent.STM as STM
 import Control.Lens
 import Data.Default
-import System.Directory (removeFile, makeAbsolute)
+import System.Directory (removeFile, makeAbsolute, doesFileExist, removeDirectoryRecursive)
 import System.FilePath ((</>))
 import Control.Exception (catch, IOException)
 import qualified Data.ByteString as BS
@@ -89,6 +89,40 @@ escapePathForJson = concatMap (\c -> if c == '\\' then "\\\\" else [c])
 -- | Remove a file, ignoring errors (used for test cleanup).
 removeFileSilent :: FilePath -> IO ()
 removeFileSilent f = removeFile f `catch` \(_ :: IOException) -> return ()
+
+-- | Remove a directory tree, ignoring errors (used for test cleanup).
+removeDirSilent :: FilePath -> IO ()
+removeDirSilent d = removeDirectoryRecursive d `catch` \(_ :: IOException) -> return ()
+
+-- | Build the JSON arguments of pms-append-file.
+-- The contents must already be JSON-escaped.
+appendArgs :: FilePath -> String -> String
+appendArgs path contentsJson =
+  "{\"path\":\"" ++ escapePathForJson path ++ "\",\"contents\":\"" ++ contentsJson ++ "\"}"
+
+-- | Issue a pms-append-file command and return (isError, stdout).
+issueAppendFile :: SpecContext -> Maybe FilePath -> String -> String -> IO (Bool, String)
+issueAppendFile ctx sandbox reqId argsJson = do
+  let domDat  = (ctx^.domainDataSpecContext) { DM._sandboxDirDomainData = sandbox }
+      appDat  = ctx^.appDataSpecContext
+      cmdQ    = domDat^.DM.fileSystemQueueDomainData
+      resQ    = domDat^.DM.responseQueueDomainData
+      jsonR   = def { DM._jsonrpcJsonRpcRequest = reqId }
+      argsDat = DM.AppendFileFileSystemCommandData jsonR
+                  (DM.RawJsonByteString (BL.pack argsJson))
+      args    = DM.AppendFileFileSystemCommand argsDat
+
+  thId <- async $ SUT.runWithAppData appDat domDat
+  STM.atomically $ STM.writeTQueue cmdQ args
+
+  (DM.McpToolsCallResponse dat) <- STM.atomically $ STM.readTQueue resQ
+  cancel thId
+
+  let result   = dat^.DM.resultMcpToolsCallResponseData
+      isErr    = result^.DM.isErrorMcpToolsCallResponseResult
+      contents = result^.DM.contentMcpToolsCallResponseResult
+      stdout   = head contents ^. DM.textMcpToolsCallResponseResultContent
+  return (isErr, stdout)
 
 -- |
 --
@@ -699,6 +733,255 @@ run = do
 
         cancel thId
         removeFileSilent testFile
+
+    -- -----------------------------------------------------------------------
+    -- PB-2004 CR-0001: append-file (pure helper)
+    -- -----------------------------------------------------------------------
+    context "when building bytes to append." $ do
+      it "should insert a newline when the file does not end with one" $ \_ -> do
+        Core.appendBytes (Just 0x61) "b" `shouldBe` "\nb"
+        -- a lone CR is not treated as a line ending
+        Core.appendBytes (Just 0x0D) "b" `shouldBe` "\nb"
+
+      it "should not insert a newline when the file already ends with one" $ \_ -> do
+        Core.appendBytes (Just 0x0A) "b" `shouldBe` "b"
+
+      it "should not insert a newline for a missing or empty file" $ \_ -> do
+        Core.appendBytes Nothing "b" `shouldBe` "b"
+
+      it "should append nothing when contents is empty" $ \_ -> do
+        Core.appendBytes (Just 0x61) "" `shouldBe` ""
+        Core.appendBytes Nothing "" `shouldBe` ""
+
+    -- -----------------------------------------------------------------------
+    -- PB-2004 CR-0001: append-file (integration)
+    -- -----------------------------------------------------------------------
+    context "when append-file command issued to a file without a trailing newline." $ do
+      it "should insert a newline before contents" $ \ctx -> do
+        putStrLn "[INFO] EXECUTING CR-0001 TC-01: append-file without trailing newline."
+
+        sandboxPath <- makeAbsolute "test/data"
+        let testFile = sandboxPath </> "test-append-file-tc01.txt"
+        BS.writeFile testFile "a"
+
+        (isErr, stdout) <- issueAppendFile ctx (Just sandboxPath) "test-append-file-01"
+                             (appendArgs testFile "b")
+        body <- BS.readFile testFile
+
+        isErr  `shouldBe` False
+        stdout `shouldContain` testFile
+        body   `shouldBe` "a\nb"
+
+        removeFileSilent testFile
+
+    context "when append-file command issued to a file ending with LF." $ do
+      it "should not add a blank line" $ \ctx -> do
+        putStrLn "[INFO] EXECUTING CR-0001 TC-02: append-file ending with LF."
+
+        sandboxPath <- makeAbsolute "test/data"
+        let testFile = sandboxPath </> "test-append-file-tc02.txt"
+        BS.writeFile testFile "a\n"
+
+        (isErr, _) <- issueAppendFile ctx (Just sandboxPath) "test-append-file-02"
+                        (appendArgs testFile "b")
+        body <- BS.readFile testFile
+
+        isErr `shouldBe` False
+        body  `shouldBe` "a\nb"
+
+        removeFileSilent testFile
+
+    context "when append-file command issued to a file ending with CRLF." $ do
+      it "should not add another newline" $ \ctx -> do
+        putStrLn "[INFO] EXECUTING CR-0001 TC-03: append-file ending with CRLF."
+
+        sandboxPath <- makeAbsolute "test/data"
+        let testFile = sandboxPath </> "test-append-file-tc03.txt"
+        BS.writeFile testFile "a\r\n"
+
+        (isErr, _) <- issueAppendFile ctx (Just sandboxPath) "test-append-file-03"
+                        (appendArgs testFile "b")
+        body <- BS.readFile testFile
+
+        isErr `shouldBe` False
+        body  `shouldBe` "a\r\nb"
+
+        removeFileSilent testFile
+
+    context "when append-file command issued to an empty file." $ do
+      it "should write contents only" $ \ctx -> do
+        putStrLn "[INFO] EXECUTING CR-0001 TC-04: append-file to empty file."
+
+        sandboxPath <- makeAbsolute "test/data"
+        let testFile = sandboxPath </> "test-append-file-tc04.txt"
+        BS.writeFile testFile ""
+
+        (isErr, _) <- issueAppendFile ctx (Just sandboxPath) "test-append-file-04"
+                        (appendArgs testFile "b")
+        body <- BS.readFile testFile
+
+        isErr `shouldBe` False
+        body  `shouldBe` "b"
+
+        removeFileSilent testFile
+
+    context "when append-file command issued to a missing file." $ do
+      it "should create the file with contents only" $ \ctx -> do
+        putStrLn "[INFO] EXECUTING CR-0001 TC-05: append-file to missing file."
+
+        sandboxPath <- makeAbsolute "test/data"
+        let testFile = sandboxPath </> "test-append-file-tc05.txt"
+        removeFileSilent testFile
+
+        (isErr, _) <- issueAppendFile ctx (Just sandboxPath) "test-append-file-05"
+                        (appendArgs testFile "b")
+        body <- BS.readFile testFile
+
+        isErr `shouldBe` False
+        body  `shouldBe` "b"
+
+        removeFileSilent testFile
+
+    context "when append-file command issued to a file in a missing directory." $ do
+      it "should create the parent directories" $ \ctx -> do
+        putStrLn "[INFO] EXECUTING CR-0001 TC-05b: append-file with missing parent directory."
+
+        sandboxPath <- makeAbsolute "test/data"
+        let rootDir  = sandboxPath </> "test-append-file-tc05b"
+            testFile = rootDir </> "sub" </> "file.txt"
+        removeDirSilent rootDir
+
+        (isErr, _) <- issueAppendFile ctx (Just sandboxPath) "test-append-file-05b"
+                        (appendArgs testFile "b")
+        body <- BS.readFile testFile
+
+        isErr `shouldBe` False
+        body  `shouldBe` "b"
+
+        removeDirSilent rootDir
+
+    context "when append-file command issued with Japanese text." $ do
+      it "should append UTF-8 text without mojibake" $ \ctx -> do
+        putStrLn "[INFO] EXECUTING CR-0001 TC-06: append-file UTF-8 Japanese text."
+
+        sandboxPath <- makeAbsolute "test/data"
+        let testFile = sandboxPath </> "test-append-file-tc06.txt"
+        BS.writeFile testFile "abc"
+
+        (isErr, _) <- issueAppendFile ctx (Just sandboxPath) "test-append-file-06"
+                        (appendArgs testFile "\\u65e5\\u672c\\u8a9e")
+        body <- BS.readFile testFile
+
+        isErr `shouldBe` False
+        body  `shouldBe` BS.append "abc\n" (TE.encodeUtf8 (T.pack "日本語"))
+
+        removeFileSilent testFile
+
+    context "when append-file command issued repeatedly." $ do
+      it "should chain contents separated by newlines" $ \ctx -> do
+        putStrLn "[INFO] EXECUTING CR-0001 TC-07: append-file repeated."
+
+        sandboxPath <- makeAbsolute "test/data"
+        let testFile = sandboxPath </> "test-append-file-tc07.txt"
+        BS.writeFile testFile "a"
+
+        (isErr1, _) <- issueAppendFile ctx (Just sandboxPath) "test-append-file-07a"
+                         (appendArgs testFile "b")
+        (isErr2, _) <- issueAppendFile ctx (Just sandboxPath) "test-append-file-07b"
+                         (appendArgs testFile "c")
+        body <- BS.readFile testFile
+
+        isErr1 `shouldBe` False
+        isErr2 `shouldBe` False
+        body   `shouldBe` "a\nb\nc"
+
+        removeFileSilent testFile
+
+    context "when append-file command issued with empty contents." $ do
+      it "should leave an existing file unchanged" $ \ctx -> do
+        putStrLn "[INFO] EXECUTING CR-0001 TC-08: append-file empty contents (existing file)."
+
+        sandboxPath <- makeAbsolute "test/data"
+        let testFile = sandboxPath </> "test-append-file-tc08.txt"
+        BS.writeFile testFile "a"
+
+        (isErr, _) <- issueAppendFile ctx (Just sandboxPath) "test-append-file-08"
+                        (appendArgs testFile "")
+        body <- BS.readFile testFile
+
+        isErr `shouldBe` False
+        body  `shouldBe` "a"
+
+        removeFileSilent testFile
+
+      it "should not create a missing file" $ \ctx -> do
+        putStrLn "[INFO] EXECUTING CR-0001 TC-08b: append-file empty contents (missing file)."
+
+        sandboxPath <- makeAbsolute "test/data"
+        let testFile = sandboxPath </> "test-append-file-tc08b.txt"
+        removeFileSilent testFile
+
+        (isErr, _) <- issueAppendFile ctx (Just sandboxPath) "test-append-file-08b"
+                        (appendArgs testFile "")
+        exists <- doesFileExist testFile
+
+        isErr  `shouldBe` False
+        exists `shouldBe` False
+
+    context "when append-file command issued with path outside sandbox." $ do
+      it "should return error response" $ \ctx -> do
+        putStrLn "[INFO] EXECUTING CR-0001 TC-09: append-file sandbox violation."
+
+        (isErr, _) <- issueAppendFile ctx (Just "C:/sandbox") "test-append-file-09"
+                        (appendArgs "C:/outside/target.txt" "b")
+
+        isErr `shouldBe` True
+
+    context "when append-file command issued with contents over 1MB." $ do
+      it "should return an error and leave the file unchanged" $ \ctx -> do
+        putStrLn "[INFO] EXECUTING CR-0001 TC-10: append-file contents size limit."
+
+        sandboxPath <- makeAbsolute "test/data"
+        let testFile = sandboxPath </> "test-append-file-tc10.txt"
+        BS.writeFile testFile "keep"
+
+        (isErr, _) <- issueAppendFile ctx (Just sandboxPath) "test-append-file-10"
+                        (appendArgs testFile (replicate (1024 * 1024 + 1) 'x'))
+        body <- BS.readFile testFile
+
+        isErr `shouldBe` True
+        body  `shouldBe` "keep"
+
+        removeFileSilent testFile
+
+    context "when append-file command issued with invalid arguments." $ do
+      it "should return an error and leave the file unchanged" $ \ctx -> do
+        putStrLn "[INFO] EXECUTING CR-0001 TC-11: append-file invalid arguments."
+
+        sandboxPath <- makeAbsolute "test/data"
+        let testFile = sandboxPath </> "test-append-file-tc11.txt"
+        BS.writeFile testFile "keep"
+
+        -- "contents" is missing
+        (isErr, _) <- issueAppendFile ctx (Just sandboxPath) "test-append-file-11"
+                        ("{\"path\":\"" ++ escapePathForJson testFile ++ "\"}")
+        body <- BS.readFile testFile
+
+        isErr `shouldBe` True
+        body  `shouldBe` "keep"
+
+        removeFileSilent testFile
+
+    context "when append-file command issued with a directory path." $ do
+      it "should return error response" $ \ctx -> do
+        putStrLn "[INFO] EXECUTING CR-0001 TC-12: append-file directory path."
+
+        sandboxPath <- makeAbsolute "test/data"
+
+        (isErr, _) <- issueAppendFile ctx (Just sandboxPath) "test-append-file-12"
+                        (appendArgs sandboxPath "b")
+
+        isErr `shouldBe` True
 
     -- -----------------------------------------------------------------------
     -- CR-05: replace-file

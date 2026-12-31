@@ -124,6 +124,23 @@ instance Default WriteFileParams where
       , _contentsWriteFileParams = def
       }
 
+-- | MCP tool arguments for pms-append-file.
+-- Carries the target file path and the contents to append.
+data AppendFileParams =
+  AppendFileParams {
+    _pathAppendFileParams     :: String  -- ^ path of the file to append to
+  , _contentsAppendFileParams :: String  -- ^ contents to append
+  } deriving (Show, Read, Eq)
+
+$(deriveJSON defaultOptions {fieldLabelModifier = DM.dropDataName "AppendFileParams", omitNothingFields = True} ''AppendFileParams)
+makeLenses ''AppendFileParams
+
+instance Default AppendFileParams where
+  def = AppendFileParams {
+        _pathAppendFileParams     = def
+      , _contentsAppendFileParams = def
+      }
+
 -- | MCP tool arguments for pms-file-info.
 -- Carries the target file path.
 data FileInfoParams =
